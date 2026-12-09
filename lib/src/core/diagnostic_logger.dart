@@ -1,6 +1,8 @@
 import 'dart:collection';
 import 'dart:developer' as developer;
 
+import '../security/data_redactor.dart';
+
 /// Severity levels for SDK internal diagnostic logs.
 enum DiagnosticLogLevel { debug, info, warning, error }
 
@@ -73,6 +75,7 @@ class DiagnosticLogger {
   DiagnosticLogListener? _listener;
   final ListQueue<DiagnosticLogEntry> _recentEntries =
       ListQueue<DiagnosticLogEntry>();
+  final DataRedactor _redactor = DataRedactor();
 
   /// Sets or clears an external log listener.
   set listener(DiagnosticLogListener? value) => _listener = value;
@@ -138,13 +141,17 @@ class DiagnosticLogger {
       return;
     }
     try {
+      final sanitizedMessage = _redactor.redactText(message);
+      final sanitizedError = error == null
+          ? null
+          : _redactor.redactText(error.toString());
       final entry = DiagnosticLogEntry(
         timestamp: DateTime.now().toUtc(),
         level: level,
         tag: tag,
-        message: message,
-        error: error?.toString(),
-        context: context == null ? null : Map<String, Object?>.from(context),
+        message: sanitizedMessage,
+        error: sanitizedError,
+        context: context == null ? null : _redactor.redactMap(context),
       );
       if (maxBufferedEntries > 0) {
         if (_recentEntries.length >= maxBufferedEntries) {
@@ -154,10 +161,10 @@ class DiagnosticLogger {
       }
       if (enableConsoleOutput) {
         developer.log(
-          '[$tag] $message${error != null ? ' ($error)' : ''}',
+          '[$tag] $sanitizedMessage${sanitizedError != null ? ' ($sanitizedError)' : ''}',
           name: 'MobileDiagnosticSdk',
           level: _toDeveloperLevel(level),
-          error: error,
+          error: sanitizedError,
           stackTrace: stackTrace,
         );
       }

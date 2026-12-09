@@ -14,6 +14,7 @@ import '../models/capture_event.dart';
 import '../models/diagnostic_event.dart';
 import '../models/diagnostic_incident.dart';
 import '../models/recording_event_model.dart';
+import '../security/data_redactor.dart';
 import '../upload/bundle_compressor.dart';
 import '../utils/diagnostic_id_generator.dart';
 import '../utils/timestamp_utils.dart';
@@ -490,7 +491,7 @@ class IncidentManager {
       if (existing != null) {
         final failed = existing.copyWith(
           status: IncidentLifecycleStatus.failed,
-          lastUploadError: error.toString(),
+          lastUploadError: DataRedactor().redactText(error.toString()),
         );
         await _incidentRepository.upsertIncident(failed);
         return failed;

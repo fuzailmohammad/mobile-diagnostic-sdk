@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:drift/drift.dart';
+import 'package:path/path.dart' as p;
 
 import '../../models/diagnostic_incident.dart';
 import '../../models/incident_bundle_details.dart';
@@ -178,7 +179,8 @@ class DiagnosticIncidentRepository {
     return _db.transaction(() async {
       var deletedCount = 0;
 
-      // 1. Delete uploaded/cancelled incidents older than retentionDays.
+      // 1. Delete uploaded, cancelled, and retry-exhausted failed incidents
+      //    older than retentionDays. Queued/pending/uploading incidents are preserved.
       final staleIncidents =
           await (_db.select(_db.diagnosticIncidents)..where(
                 (t) =>
@@ -186,6 +188,7 @@ class DiagnosticIncidentRepository {
                     t.uploadStatus.isIn(<String>[
                       IncidentUploadStatus.uploaded.name,
                       IncidentUploadStatus.cancelled.name,
+                      IncidentUploadStatus.failed.name,
                     ]),
               ))
               .get();
@@ -274,6 +277,30 @@ class DiagnosticIncidentRepository {
           deletedCount += await (_db.delete(
             _db.diagnosticIncidents,
           )..where((t) => t.incidentId.equals(inc.incidentId))).go();
+        }
+      }
+
+      // 4. Sweep orphaned temporary *.tmp.zip staging files left behind by
+      //    abrupt process termination.
+      if (_db.databasePath != null) {
+        final bundlesDir = Directory(
+          p.join(File(_db.databasePath!).parent.path, 'bundles'),
+        );
+        if (await bundlesDir.exists()) {
+          final tempCutoff = TimestampUtils.nowUtc().subtract(
+            const Duration(hours: 1),
+          );
+          await for (final entity in bundlesDir.list(followLinks: false)) {
+            if (entity is File && entity.path.endsWith('.tmp.zip')) {
+              try {
+                final stat = await entity.stat();
+                if (stat.modified.toUtc().isBefore(tempCutoff)) {
+                  await entity.delete();
+                  deletedCount++;
+                }
+              } catch (_) {}
+            }
+          }
         }
       }
 

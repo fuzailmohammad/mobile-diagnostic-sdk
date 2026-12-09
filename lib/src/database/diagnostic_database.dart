@@ -55,10 +55,12 @@ class DiagnosticDatabase extends _$DiagnosticDatabase {
   DiagnosticDatabase(
     super.executor, {
     this.databasePath,
-    this.isEncrypted = false,
-    this.cipherVersion,
+    bool isEncrypted = false,
+    String? cipherVersion,
     DiagnosticLogger? logger,
-  }) : _logger = logger ?? DiagnosticLogger();
+  }) : _isEncrypted = isEncrypted,
+       _cipherVersion = cipherVersion,
+       _logger = logger ?? DiagnosticLogger();
 
   /// Creates an in-memory database instance for automated testing.
   factory DiagnosticDatabase.inMemory({
@@ -110,12 +112,8 @@ class DiagnosticDatabase extends _$DiagnosticDatabase {
       final executor = NativeDatabase.createInBackground(
         file,
         setup: (sqlite.Database rawDb) {
-          rawDb.execute('PRAGMA foreign_keys = ON;');
           if (enableEncryption && encryptionKey != null) {
-            final cipherRows = rawDb.select('PRAGMA cipher_version;');
-            final detectedCipher = cipherRows.isNotEmpty
-                ? cipherRows.first.values.firstOrNull?.toString()
-                : null;
+            final detectedCipher = _detectRawCipherEngine(rawDb);
             if (detectedCipher == null || detectedCipher.trim().isEmpty) {
               if (!allowUnencryptedFallback) {
                 throw const DiagnosticDatabaseEncryptionException(
@@ -127,8 +125,8 @@ class DiagnosticDatabase extends _$DiagnosticDatabase {
               }
               activeLogger.warning(
                 'DiagnosticDatabase',
-                'Encryption requested but cipher_version is empty; falling back '
-                    'to unencrypted SQLite as explicitly permitted.',
+                'Encryption requested but no cipher engine detected; falling '
+                    'back to unencrypted SQLite as explicitly permitted.',
               );
             } else {
               final escapedKey = encryptionKey.replaceAll("'", "''");
@@ -138,6 +136,7 @@ class DiagnosticDatabase extends _$DiagnosticDatabase {
               actualCipherVersion = detectedCipher;
             }
           }
+          rawDb.execute('PRAGMA foreign_keys = ON;');
           rawDb.execute('PRAGMA journal_mode = WAL;');
           rawDb.execute('PRAGMA synchronous = NORMAL;');
         },
@@ -155,20 +154,15 @@ class DiagnosticDatabase extends _$DiagnosticDatabase {
       // issues are caught deterministically during initialization.
       await db.customSelect('SELECT 1;').get();
       // Sync flags set in background isolate via pragma check on main connection.
-      final cipherCheck = await db.customSelect('PRAGMA cipher_version;').get();
-      final reportedCipher = cipherCheck.isNotEmpty
-          ? cipherCheck.first.data.values.firstOrNull?.toString()
-          : null;
+      final reportedCipher = await _detectCipherEngine(db);
       final isActuallyEncrypted =
           enableEncryption &&
           reportedCipher != null &&
           reportedCipher.isNotEmpty;
 
-      return DiagnosticDatabase._withResolvedStatus(
-        db,
-        isEncrypted: isActuallyEncrypted,
-        cipherVersion: isActuallyEncrypted ? reportedCipher : null,
-      );
+      db._isEncrypted = isActuallyEncrypted;
+      db._cipherVersion = isActuallyEncrypted ? reportedCipher : null;
+      return db;
     }
 
     try {
@@ -215,22 +209,85 @@ class DiagnosticDatabase extends _$DiagnosticDatabase {
     }
   }
 
-  DiagnosticDatabase._withResolvedStatus(
-    DiagnosticDatabase source, {
-    required this.isEncrypted,
-    this.cipherVersion,
-  }) : databasePath = source.databasePath,
-       _logger = source._logger,
-       super(source.executor);
-
   /// File path of the isolated SQLite database, or `null` when in-memory.
   final String? databasePath;
 
+  bool _isEncrypted;
+  String? _cipherVersion;
+
   /// Whether SQLite encryption is genuinely active on this connection.
-  final bool isEncrypted;
+  bool get isEncrypted => _isEncrypted;
 
   /// Cipher version reported by SQLite, or `null` for standard unencrypted SQLite.
-  final String? cipherVersion;
+  String? get cipherVersion => _cipherVersion;
+
+  static String? _detectRawCipherEngine(sqlite.Database rawDb) {
+    try {
+      final cipherVersionRows = rawDb.select('PRAGMA cipher_version;');
+      final cv = cipherVersionRows.isNotEmpty
+          ? cipherVersionRows.first.values.firstOrNull?.toString()
+          : null;
+      if (cv != null && cv.trim().isNotEmpty) {
+        return cv.trim();
+      }
+    } catch (_) {}
+
+    try {
+      final mcRows = rawDb.select('SELECT sqlite3mc_version();');
+      final mc = mcRows.isNotEmpty
+          ? mcRows.first.values.firstOrNull?.toString()
+          : null;
+      if (mc != null && mc.trim().isNotEmpty) {
+        return mc.trim();
+      }
+    } catch (_) {}
+
+    try {
+      final cipherRows = rawDb.select('PRAGMA cipher;');
+      final cipher = cipherRows.isNotEmpty
+          ? cipherRows.first.values.firstOrNull?.toString()
+          : null;
+      if (cipher != null && cipher.trim().isNotEmpty) {
+        return cipher.trim();
+      }
+    } catch (_) {}
+
+    return null;
+  }
+
+  static Future<String?> _detectCipherEngine(DiagnosticDatabase db) async {
+    try {
+      final cvRows = await db.customSelect('PRAGMA cipher_version;').get();
+      final cv = cvRows.isNotEmpty
+          ? cvRows.first.data.values.firstOrNull?.toString()
+          : null;
+      if (cv != null && cv.trim().isNotEmpty) {
+        return cv.trim();
+      }
+    } catch (_) {}
+
+    try {
+      final mcRows = await db.customSelect('SELECT sqlite3mc_version();').get();
+      final mc = mcRows.isNotEmpty
+          ? mcRows.first.data.values.firstOrNull?.toString()
+          : null;
+      if (mc != null && mc.trim().isNotEmpty) {
+        return mc.trim();
+      }
+    } catch (_) {}
+
+    try {
+      final cipherRows = await db.customSelect('PRAGMA cipher;').get();
+      final cipher = cipherRows.isNotEmpty
+          ? cipherRows.first.data.values.firstOrNull?.toString()
+          : null;
+      if (cipher != null && cipher.trim().isNotEmpty) {
+        return cipher.trim();
+      }
+    } catch (_) {}
+
+    return null;
+  }
 
   final DiagnosticLogger _logger;
   bool _isClosed = false;
@@ -325,6 +382,11 @@ class DiagnosticDatabase extends _$DiagnosticDatabase {
         integrityCheckResult: quickCheck,
       );
     } catch (error) {
+      _logger.warning(
+        'DiagnosticDatabase',
+        'Database health check failed.',
+        error: error,
+      );
       return DatabaseHealthReport(
         isHealthy: false,
         isOpen: !_isClosed,

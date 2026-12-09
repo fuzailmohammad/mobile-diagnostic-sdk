@@ -427,25 +427,30 @@ Provide `remoteConfigUrl` or `remoteConfigFetcher` returning JSON matching:
 
 ## Database Encryption Setup (Optional)
 
-By default, the SDK stores data in an isolated SQLite database (`mobile_diagnostic_sdk.sqlite`) inside `getApplicationSupportDirectory()`. To enable SQLite encryption using `SQLite3MultipleCiphers`:
+By default, the SDK stores data in an isolated SQLite database (`mobile_diagnostic_sdk.sqlite`) inside `getApplicationSupportDirectory()`. To enable SQLite encryption using `SQLite3MultipleCiphers` (`sqlite3mc`) or `SQLCipher`:
 
-1. Add the `sqlite3` hook user-define to your **application's** `pubspec.yaml` (see [sqlite3 hook documentation](https://github.com/simolus3/sqlite3.dart/blob/main/sqlite3/doc/hook.md)):
+1. Add the `sqlite3` hook user-define to your **host application's** `pubspec.yaml` (see [sqlite3 hook documentation](https://github.com/simolus3/sqlite3.dart/blob/main/sqlite3/doc/hook.md)):
    ```yaml
    hooks:
      user_defines:
        sqlite3:
-         source: sqlite3mc
+         source: sqlite3mc # or sqlcipher
    ```
+   > **Important:** `hooks.user_defines` must be declared in your **root application's** `pubspec.yaml` (library packages cannot override native asset user-defines for consumers). After adding it, run `flutter clean && flutter pub get` so the native asset hook downloads/bundles `sqlite3mc`.
 2. Set `enableDatabaseEncryption: true` in `DiagnosticConfig`:
    ```dart
    DiagnosticConfig(
      applicationId: 'my_app',
      enableDatabaseEncryption: true,
-     // Keep false (default) to fail securely if sqlite3mc is missing:
+     // Keep false (default) to fail securely if sqlite3mc/sqlcipher is missing:
      allowUnencryptedDatabaseFallback: false,
    );
    ```
-3. Verify live status via `await MobileDiagnosticSdk.instance.getDatabaseHealth()` (`isEncrypted` and `cipherVersion`).
+3. Verify live status via `await MobileDiagnosticSdk.instance.getDatabaseHealth()`:
+   - `isEncrypted` will be `true`.
+   - `cipherVersion` reports the active cipher engine (`SQLite3 Multiple Ciphers ...` via `SELECT sqlite3mc_version()` / `PRAGMA cipher` for `sqlite3mc`, or `PRAGMA cipher_version` for `sqlcipher`).
+   - Note that `sqlite3mc` uses its default `chacha20` cipher where `PRAGMA cipher_version` is empty by design and `SELECT sqlite3mc_version()` / `PRAGMA cipher` identifies the active engine; `DiagnosticDatabase` checks all three before applying `PRAGMA key`.
+   - When `enableDatabaseEncryption: true` and no cipher binary is present, `DiagnosticDatabase.open` throws `DiagnosticDatabaseEncryptionException` by default without wiping any existing database.
 
 ---
 

@@ -723,4 +723,117 @@ void main() {
       },
     );
   });
+
+  group('Temp Files, Retention & Log Privacy Audit', () {
+    test(
+      'DiagnosticLogger redacts Bearer tokens and sensitive context keys',
+      () {
+        final logger = DiagnosticLogger(minimumLevel: DiagnosticLogLevel.debug);
+        logger.error(
+          'Upload',
+          'Upload failed with Bearer top_secret_token_999',
+          error: StateError('Authorization Bearer another_secret_123'),
+          context: const {'password': 'raw_password_val', 'attempt': 2},
+        );
+        expect(logger.recentEntries.length, 1);
+        final entry = logger.recentEntries.first;
+        expect(entry.message.contains('top_secret_token_999'), isFalse);
+        expect(entry.error?.contains('another_secret_123'), isFalse);
+        expect(entry.context?['password'], '[REDACTED]');
+        expect(entry.context?['attempt'], 2);
+      },
+    );
+
+    test(
+      'cleanupRetention removes stale *.tmp.zip files and expired failed incidents while keeping queued incidents',
+      () async {
+        final secureStorage = SecureStorageManager(store: _InMemoryStore());
+        final db = await DiagnosticDatabase.open(
+          secureStorage: secureStorage,
+          customDirectoryPath: tempDir.path,
+        );
+        try {
+          final sessionRepo = DiagnosticSessionRepository(db);
+          final eventRepo = DiagnosticEventRepository(db);
+          final telemetryRepo = DiagnosticTelemetryRepository(db);
+          final incidentRepo = DiagnosticIncidentRepository(
+            db,
+            eventRepo,
+            telemetryRepo,
+          );
+
+          final oldTime = DateTime.now().toUtc().subtract(
+            const Duration(days: 14),
+          );
+          await sessionRepo.upsertSession(
+            DiagnosticSession(
+              sessionId: 'ses_ret',
+              applicationId: 'app',
+              installationId: 'inst',
+              startedAt: oldTime,
+            ),
+          );
+
+          final bundlesDir = Directory(
+            p.join(tempDir.path, 'mobile_diagnostic_sdk', 'bundles'),
+          );
+          await bundlesDir.create(recursive: true);
+
+          final failedZip = File(p.join(bundlesDir.path, 'inc_failed_old.zip'));
+          await failedZip.writeAsString('old_failed_zip_bytes');
+          final queuedZip = File(p.join(bundlesDir.path, 'inc_queued_old.zip'));
+          await queuedZip.writeAsString('queued_zip_bytes');
+
+          // Create an orphaned *.tmp.zip with an old mtime
+          final orphanTmp = File(p.join(bundlesDir.path, 'inc_orphan.tmp.zip'));
+          await orphanTmp.writeAsString('partial_tmp_zip');
+          await orphanTmp.setLastModified(
+            DateTime.now().toUtc().subtract(const Duration(hours: 2)),
+          );
+
+          await incidentRepo.upsertIncident(
+            DiagnosticIncident(
+              incidentId: 'inc_failed_old',
+              sessionId: 'ses_ret',
+              applicationId: 'app',
+              triggerType: IncidentTriggerType.manual,
+              triggerTimestamp: oldTime,
+              windowStart: oldTime,
+              windowEnd: oldTime,
+              status: IncidentLifecycleStatus.bundleReady,
+              uploadStatus: IncidentUploadStatus.failed,
+              bundlePath: failedZip.path,
+            ),
+          );
+          await incidentRepo.upsertIncident(
+            DiagnosticIncident(
+              incidentId: 'inc_queued_old',
+              sessionId: 'ses_ret',
+              applicationId: 'app',
+              triggerType: IncidentTriggerType.manual,
+              triggerTimestamp: oldTime,
+              windowStart: oldTime,
+              windowEnd: oldTime,
+              status: IncidentLifecycleStatus.bundleReady,
+              uploadStatus: IncidentUploadStatus.queued,
+              bundlePath: queuedZip.path,
+            ),
+          );
+
+          await incidentRepo.cleanupRetention(
+            retentionDays: 7,
+            maxStorageMb: 50,
+          );
+
+          expect(await orphanTmp.exists(), isFalse);
+          expect(await failedZip.exists(), isFalse);
+          expect(await incidentRepo.getIncident('inc_failed_old'), isNull);
+          expect(await queuedZip.exists(), isTrue);
+          expect(await incidentRepo.getIncident('inc_queued_old'), isNotNull);
+        } finally {
+          await db.close();
+        }
+      },
+    );
+  });
 }
