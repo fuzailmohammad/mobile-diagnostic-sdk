@@ -6,7 +6,7 @@ Security updates are provided for the latest `1.x` release of `mobile_diagnostic
 
 ## Reporting a Vulnerability
 
-Please report suspected security vulnerabilities privately to `security@mobilediagnostic.dev` rather than opening a public GitHub issue. Include:
+Please report suspected security vulnerabilities privately to `mohdfuzail.dev@gmail.com` rather than opening a public GitHub issue. Include:
 
 - Affected SDK version and platform (Android / iOS)
 - Steps to reproduce or minimal test case
