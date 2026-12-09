@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
@@ -160,37 +162,50 @@ class BundleCompressor {
         '$rootFolder/metadata.json': metadata,
       };
 
-      final archive = Archive();
+      final encodedEntries = <String, String>{};
       for (final entry in files.entries) {
-        final jsonStr = const JsonEncoder.withIndent('  ').convert(entry.value);
-        final bytes = utf8.encode(jsonStr);
-        archive.addFile(ArchiveFile.bytes(entry.key, bytes));
+        encodedEntries[entry.key] = const JsonEncoder.withIndent(
+          '  ',
+        ).convert(entry.value);
       }
 
-      final zipBytes = ZipEncoder().encode(archive);
-      if (zipBytes.isEmpty) {
-        throw const BundleCompressionException(
-          'ZipEncoder produced empty archive bytes.',
-        );
-      }
-      if (zipBytes.length > maxBundleSizeBytes) {
-        throw BundleCompressionException(
-          'Compressed bundle size (${zipBytes.length} bytes) exceeds '
-          'maxBundleSizeBytes ($maxBundleSizeBytes bytes).',
-        );
-      }
+      final expectedCount = encodedEntries.length;
+      final compressedPayload = await Isolate.run<(Uint8List, String)>(() {
+        final archive = Archive();
+        for (final entry in encodedEntries.entries) {
+          final bytes = utf8.encode(entry.value);
+          archive.addFile(ArchiveFile.bytes(entry.key, bytes));
+        }
+
+        final encoded = ZipEncoder().encode(archive);
+        if (encoded.isEmpty) {
+          throw const BundleCompressionException(
+            'ZipEncoder produced empty archive bytes.',
+          );
+        }
+        final zipBytes = Uint8List.fromList(encoded);
+        if (zipBytes.length > maxBundleSizeBytes) {
+          throw BundleCompressionException(
+            'Compressed bundle size (${zipBytes.length} bytes) exceeds '
+            'maxBundleSizeBytes ($maxBundleSizeBytes bytes).',
+          );
+        }
+
+        final decoded = ZipDecoder().decodeBytes(zipBytes);
+        if (decoded.files.length != expectedCount) {
+          throw const BundleCompressionException(
+            'Archive integrity verification failed: file count mismatch.',
+          );
+        }
+
+        final digest = sha256.convert(zipBytes).toString();
+        return (zipBytes, digest);
+      });
+
+      final zipBytes = compressedPayload.$1;
+      final digest = compressedPayload.$2;
 
       await tempFile.writeAsBytes(zipBytes, flush: true);
-
-      // Verify ZIP archive integrity before finalizing.
-      final decoded = ZipDecoder().decodeBytes(zipBytes);
-      if (decoded.files.length != files.length) {
-        throw const BundleCompressionException(
-          'Archive integrity verification failed: file count mismatch.',
-        );
-      }
-
-      final digest = sha256.convert(zipBytes).toString();
       if (await finalFile.exists()) {
         await finalFile.delete();
       }

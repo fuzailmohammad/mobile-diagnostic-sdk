@@ -4,9 +4,9 @@ description: >-
   device diagnostics, network monitoring, API tracing, application event tracking,
   local incident storage, and configurable automatic diagnostic uploads.
 version: 1.0.0
-homepage: https://github.com/mobilediagnostic/mobile_diagnostic_sdk
-repository: https://github.com/mobilediagnostic/mobile_diagnostic_sdk
-issue_tracker: https://github.com/mobilediagnostic/mobile_diagnostic_sdk/issues
+homepage: https://github.com/fuzailmohammad/mobile_diagnostic_sdk
+repository: https://github.com/fuzailmohammad/mobile_diagnostic_sdk
+issue_tracker: https://github.com/fuzailmohammad/mobile_diagnostic_sdk/issues
 topics:
   - diagnostics
   - monitoring

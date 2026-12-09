@@ -190,7 +190,8 @@ class DiagnosticDioInterceptor extends Interceptor {
     }
 
     final reqSize = _estimateSize(options.data);
-    final respSize = _estimateSize(response?.data);
+    final respSize =
+        _estimateSize(response?.data) ?? _parseContentLength(response?.headers);
 
     String? reqBody;
     if (captureRequestBody && options.data != null) {
@@ -214,7 +215,8 @@ class DiagnosticDioInterceptor extends Interceptor {
     final isTimeout =
         dioException?.type == DioExceptionType.connectionTimeout ||
         dioException?.type == DioExceptionType.sendTimeout ||
-        dioException?.type == DioExceptionType.receiveTimeout;
+        dioException?.type == DioExceptionType.receiveTimeout ||
+        dioException?.type == DioExceptionType.transformTimeout;
     final isNetworkError =
         dioException?.type == DioExceptionType.connectionError ||
         dioException?.type == DioExceptionType.badCertificate ||
@@ -296,10 +298,11 @@ class DiagnosticDioInterceptor extends Interceptor {
     if (data is List<int>) return data.length;
     if (data is String) return data.length;
     if (data is FormData) return data.length;
-    try {
-      return data.toString().length;
-    } catch (_) {
-      return null;
-    }
+    return null;
+  }
+
+  int? _parseContentLength(Headers? headers) {
+    final raw = headers?.value(Headers.contentLengthHeader);
+    return raw == null ? null : int.tryParse(raw);
   }
 }

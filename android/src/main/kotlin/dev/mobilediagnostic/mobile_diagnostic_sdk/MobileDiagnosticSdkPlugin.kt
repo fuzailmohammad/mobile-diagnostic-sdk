@@ -26,6 +26,8 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.function.Consumer
 
 /**
@@ -59,8 +61,10 @@ class MobileDiagnosticSdkPlugin :
     }
 
     private var currentActivity: Activity? = null
+    private var registeredApplication: Application? = null
     private var isActivityActive: Boolean = false
     private var lifecycleRegistered: Boolean = false
+    private var mediaQueryExecutor: ExecutorService? = null
 
     private var captureDetectionEnabled: Boolean = false
     private var screenshotDetectionEnabled: Boolean = false
@@ -92,6 +96,9 @@ class MobileDiagnosticSdkPlugin :
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         stopCaptureDetection()
+        unregisterLifecycleCallbacksIfNeeded()
+        mediaQueryExecutor?.shutdownNow()
+        mediaQueryExecutor = null
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
         eventChannel?.setStreamHandler(null)
@@ -148,16 +155,18 @@ class MobileDiagnosticSdkPlugin :
     private fun registerLifecycleCallbacksIfNeeded(application: Application?) {
         if (!lifecycleRegistered && application != null) {
             application.registerActivityLifecycleCallbacks(this)
+            registeredApplication = application
             lifecycleRegistered = true
         }
     }
 
     private fun unregisterLifecycleCallbacksIfNeeded() {
-        val app = currentActivity?.application ?: (applicationContext as? Application)
+        val app = registeredApplication ?: currentActivity?.application ?: (applicationContext as? Application)
         if (lifecycleRegistered && app != null) {
             app.unregisterActivityLifecycleCallbacks(this)
-            lifecycleRegistered = false
         }
+        registeredApplication = null
+        lifecycleRegistered = false
     }
 
     // endregion
@@ -251,6 +260,7 @@ class MobileDiagnosticSdkPlugin :
         screenshotDetectionEnabled = false
         recordingDetectionEnabled = false
         unregisterNativeDetectors()
+        isRecordingActive = false
     }
 
     private fun registerNativeDetectors() {
@@ -346,13 +356,18 @@ class MobileDiagnosticSdkPlugin :
         }
 
         val resolver: ContentResolver = applicationContext.contentResolver
+        val executor = mediaQueryExecutor ?: Executors.newSingleThreadExecutor().also {
+            mediaQueryExecutor = it
+        }
         val observer = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 super.onChange(selfChange, uri)
                 if (!captureDetectionEnabled || !screenshotDetectionEnabled || !isActivityActive) {
                     return
                 }
-                inspectMediaStoreChange(resolver, uri)
+                executor.execute {
+                    inspectMediaStoreChange(resolver, uri)
+                }
             }
         }
         try {

@@ -96,6 +96,27 @@ class DiagnosticIncidentRepository {
     return listIncidents(status: IncidentLifecycleStatus.collecting);
   }
 
+  /// Returns incidents interrupted mid-lifecycle (`collecting`, `finalized`, or
+  /// `bundleReady` without having been queued for upload yet).
+  Future<List<DiagnosticIncident>> getInterruptedIncidents() async {
+    final rows =
+        await (_db.select(_db.diagnosticIncidents)
+              ..where(
+                (t) =>
+                    t.status.isIn(<String>[
+                      IncidentLifecycleStatus.collecting.name,
+                      IncidentLifecycleStatus.finalized.name,
+                    ]) |
+                    (t.status.equals(IncidentLifecycleStatus.bundleReady.name) &
+                        t.uploadStatus.equals(
+                          IncidentUploadStatus.pending.name,
+                        )),
+              )
+              ..orderBy([(t) => OrderingTerm.asc(t.triggerTimestampMs)]))
+            .get();
+    return rows.map(_mapRow).toList(growable: false);
+  }
+
   /// Assembles the full [IncidentBundleDetails] for [incidentId].
   Future<IncidentBundleDetails?> getIncidentDetails(String incidentId) async {
     final incident = await getIncident(incidentId);

@@ -81,26 +81,33 @@ class DiagnosticInitializer {
         rawJson = await base.remoteConfigFetcher!();
       } else if (base.remoteConfigUrl != null &&
           base.remoteConfigUrl!.trim().isNotEmpty) {
+        final ownsClient = httpClient == null;
         final client = httpClient ?? Dio();
-        final response = await client.get<dynamic>(
-          base.remoteConfigUrl!.trim(),
-          options: Options(
-            receiveTimeout: base.receiveTimeout,
-            sendTimeout: base.sendTimeout,
-            extra: const <String, dynamic>{
-              DiagnosticDioInterceptor.sdkInternalRequestExtraKey: true,
-            },
-          ),
-        );
-        final data = response.data;
-        if (data is Map<String, dynamic>) {
-          rawJson = data;
-        } else if (data is Map) {
-          rawJson = data.map((k, v) => MapEntry(k.toString(), v));
-        } else if (data is String && data.trim().isNotEmpty) {
-          final decoded = jsonDecode(data);
-          if (decoded is Map) {
-            rawJson = decoded.map((k, v) => MapEntry(k.toString(), v));
+        try {
+          final response = await client.get<dynamic>(
+            base.remoteConfigUrl!.trim(),
+            options: Options(
+              receiveTimeout: base.receiveTimeout,
+              sendTimeout: base.sendTimeout,
+              extra: const <String, dynamic>{
+                DiagnosticDioInterceptor.sdkInternalRequestExtraKey: true,
+              },
+            ),
+          );
+          final data = response.data;
+          if (data is Map<String, dynamic>) {
+            rawJson = data;
+          } else if (data is Map) {
+            rawJson = data.map((k, v) => MapEntry(k.toString(), v));
+          } else if (data is String && data.trim().isNotEmpty) {
+            final decoded = jsonDecode(data);
+            if (decoded is Map) {
+              rawJson = decoded.map((k, v) => MapEntry(k.toString(), v));
+            }
+          }
+        } finally {
+          if (ownsClient) {
+            client.close(force: false);
           }
         }
       }

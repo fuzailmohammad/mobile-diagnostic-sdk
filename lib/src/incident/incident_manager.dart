@@ -108,17 +108,27 @@ class IncidentManager {
   /// Whether a screen recording session is currently active.
   bool get isRecordingActive => _activeRecordingSessionId != null;
 
-  /// Recovers any incidents left in `collecting` state from an interrupted
-  /// previous process launch and finalizes them safely.
+  /// Recovers any incidents left in `collecting`, `finalized`, or un-queued
+  /// `bundleReady` state from an interrupted previous process launch and
+  /// completes bundling and queuing safely.
   Future<void> recoverInterruptedIncidents() async {
     try {
-      final collecting = await _incidentRepository.getCollectingIncidents();
-      for (final incident in collecting) {
+      final interrupted = await _incidentRepository.getInterruptedIncidents();
+      for (final incident in interrupted) {
         if (_openIncidents.containsKey(incident.incidentId) ||
             _finalizingIds.contains(incident.incidentId)) {
           continue;
         }
-        if (incident.triggerType == IncidentTriggerType.screenRecording) {
+        if (incident.status == IncidentLifecycleStatus.bundleReady &&
+            incident.bundlePath != null &&
+            await File(incident.bundlePath!).exists()) {
+          if (_onBundleReady != null) {
+            await _onBundleReady(incident);
+          }
+          continue;
+        }
+        if (incident.status == IncidentLifecycleStatus.collecting &&
+            incident.triggerType == IncidentTriggerType.screenRecording) {
           final interruptedEvent = RecordingEventModel(
             recordingEventId: _idGenerator.generatePrefixedId('rec'),
             recordingSessionId: incident.correlationId ?? incident.incidentId,
@@ -134,7 +144,10 @@ class IncidentManager {
         final clampedEnd = TimestampUtils.nowUtc().isBefore(incident.windowEnd)
             ? TimestampUtils.nowUtc()
             : incident.windowEnd;
-        final recovered = incident.copyWith(windowEnd: clampedEnd);
+        final recovered = incident.copyWith(
+          windowEnd: clampedEnd,
+          status: IncidentLifecycleStatus.collecting,
+        );
         await _incidentRepository.upsertIncident(recovered);
         _openIncidents[recovered.incidentId] = recovered;
         await finalizeIncident(recovered.incidentId);

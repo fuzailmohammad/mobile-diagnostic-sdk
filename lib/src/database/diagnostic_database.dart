@@ -176,6 +176,19 @@ class DiagnosticDatabase extends _$DiagnosticDatabase {
     } on DiagnosticDatabaseEncryptionException {
       rethrow;
     } catch (error) {
+      final errorStr = error.toString();
+      if (errorStr.contains('DiagnosticDatabaseEncryptionException')) {
+        throw const DiagnosticDatabaseEncryptionException(
+          'Database encryption was requested, but the loaded sqlite3 '
+          'binary does not include SQLite3MultipleCiphers or SQLCipher. '
+          'Configure `hooks.user_defines.sqlite3.source: sqlite3mc` in '
+          'your app pubspec.yaml or enable allowUnencryptedDatabaseFallback.',
+        );
+      }
+      if (enableEncryption) {
+        // Never treat an encrypted DB key/cipher failure as corruption and wipe it.
+        rethrow;
+      }
       // Detect potential database corruption and attempt safe recovery only if
       // the file cannot be opened at all.
       activeLogger.error(

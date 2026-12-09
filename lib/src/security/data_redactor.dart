@@ -136,7 +136,10 @@ class DataRedactor {
       );
       serialized = jsonEncode(redacted);
     } else if (payload is String) {
-      final trimmed = payload.trim();
+      final bounded = payload.length > maxBytes * 4
+          ? '${payload.substring(0, maxBytes * 4)}...[TRUNCATED]'
+          : payload;
+      final trimmed = bounded.trim();
       if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
           (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
         try {
@@ -147,13 +150,17 @@ class DataRedactor {
           );
           serialized = jsonEncode(redacted);
         } catch (_) {
-          serialized = redactText(payload);
+          serialized = redactText(bounded);
         }
       } else {
-        serialized = redactText(payload);
+        serialized = redactText(bounded);
       }
     } else {
-      serialized = redactText(payload.toString());
+      final rawStr = payload.toString();
+      final bounded = rawStr.length > maxBytes * 4
+          ? '${rawStr.substring(0, maxBytes * 4)}...[TRUNCATED]'
+          : rawStr;
+      serialized = redactText(bounded);
     }
 
     return truncateUtf8(serialized, maxBytes);
@@ -195,24 +202,35 @@ class DataRedactor {
     return '${redacted.substring(0, maxLength)}\n...[TRUNCATED]';
   }
 
-  /// Truncates a string to at most [maxBytes] UTF-8 characters safely.
+  /// Truncates a string to at most [maxBytes] UTF-8 bytes safely in O(log N).
   String truncateUtf8(String input, int maxBytes) {
-    if (maxBytes <= 0) {
+    if (maxBytes <= 0 || input.isEmpty) {
       return '';
     }
-    final encoded = utf8.encode(input);
-    if (encoded.length <= maxBytes) {
+    // UTF-8 uses at least 1 byte per UTF-16 code unit, so input longer than
+    // maxBytes definitely overflows and can be sliced before encoding.
+    if (input.length <= maxBytes && utf8.encode(input).length <= maxBytes) {
       return input;
     }
-    // Slice code units conservatively until UTF-8 byte length fits.
-    var end = input.length;
-    if (end > maxBytes) {
-      end = maxBytes;
+
+    var low = 0;
+    var high = input.length < maxBytes ? input.length : maxBytes;
+    while (low < high) {
+      final mid = (low + high + 1) >> 1;
+      if (utf8.encode(input.substring(0, mid)).length <= maxBytes) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
     }
-    while (end > 0 && utf8.encode(input.substring(0, end)).length > maxBytes) {
-      end--;
+    // Avoid splitting a UTF-16 surrogate pair.
+    if (low > 0 && low < input.length) {
+      final lastUnit = input.codeUnitAt(low - 1);
+      if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) {
+        low--;
+      }
     }
-    return '${input.substring(0, end)}...[TRUNCATED]';
+    return '${input.substring(0, low)}...[TRUNCATED]';
   }
 
   static bool _passesLuhn(String digits) {

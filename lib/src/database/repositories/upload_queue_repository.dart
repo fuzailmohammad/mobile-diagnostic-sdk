@@ -77,6 +77,36 @@ class UploadQueueRepository {
         .get();
   }
 
+  /// Resets any queue jobs and incidents left in `uploading` state after an
+  /// unexpected process termination back to `queued` so they retry cleanly.
+  Future<int> recoverStuckUploadingJobs() async {
+    final nowMs = TimestampUtils.toUtcMillis(TimestampUtils.nowUtc());
+    return _db.transaction(() async {
+      final count =
+          await (_db.update(_db.uploadQueue)..where(
+                (t) => t.status.equals(IncidentUploadStatus.uploading.name),
+              ))
+              .write(
+                UploadQueueCompanion(
+                  status: Value(IncidentUploadStatus.queued.name),
+                  updatedAtMs: Value(nowMs),
+                  nextAttemptAtMs: Value(nowMs),
+                ),
+              );
+
+      await (_db.update(_db.diagnosticIncidents)..where(
+            (t) => t.uploadStatus.equals(IncidentUploadStatus.uploading.name),
+          ))
+          .write(
+            DiagnosticIncidentsCompanion(
+              uploadStatus: Value(IncidentUploadStatus.queued.name),
+            ),
+          );
+
+      return count;
+    });
+  }
+
   /// Fetches the upload queue row for [incidentId], if any.
   Future<UploadQueueRow?> getByIncidentId(String incidentId) {
     return (_db.select(

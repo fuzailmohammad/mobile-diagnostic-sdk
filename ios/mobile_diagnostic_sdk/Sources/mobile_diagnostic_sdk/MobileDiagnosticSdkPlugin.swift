@@ -15,6 +15,7 @@ public final class MobileDiagnosticSdkPlugin: NSObject, FlutterPlugin, FlutterSt
   private var screenshotDetectionEnabled = false
   private var recordingDetectionEnabled = false
   private var isRecordingActive = false
+  private var detectionGeneration: UInt = 0
 
   private var notificationObservers: [NSObjectProtocol] = []
   private var sceneTraitRegistrations: [ObjectIdentifier: Any] = [:]
@@ -94,7 +95,21 @@ public final class MobileDiagnosticSdkPlugin: NSObject, FlutterPlugin, FlutterSt
       }
 
     case "getCapabilities":
-      result(buildCapabilitiesMap())
+      if Thread.isMainThread {
+        MainActor.assumeIsolated {
+          result(buildCapabilitiesMap())
+        }
+      } else {
+        DispatchQueue.main.async { [weak self] in
+          MainActor.assumeIsolated {
+            guard let self = self else {
+              result([:])
+              return
+            }
+            result(self.buildCapabilitiesMap())
+          }
+        }
+      }
 
     case "getPlatformTelemetry":
       DispatchQueue.main.async { [weak self] in
@@ -119,42 +134,52 @@ public final class MobileDiagnosticSdkPlugin: NSObject, FlutterPlugin, FlutterSt
     enableRecording: Bool,
     completion: @escaping FlutterResult
   ) {
-    DispatchQueue.main.async { [weak self] in
-      MainActor.assumeIsolated {
-        guard let self = self else {
-          completion(["started": false])
-          return
-        }
-        self.unregisterAllObservers()
-        self.captureDetectionEnabled = true
-        self.screenshotDetectionEnabled = enableScreenshots
-        self.recordingDetectionEnabled = enableRecording
+    detectionGeneration &+= 1
+    let requestGeneration = detectionGeneration
+    let work: @MainActor () -> Void = { [weak self] in
+      guard let self = self, self.detectionGeneration == requestGeneration else {
+        completion(["started": false])
+        return
+      }
+      self.unregisterAllObservers()
+      self.captureDetectionEnabled = true
+      self.screenshotDetectionEnabled = enableScreenshots
+      self.recordingDetectionEnabled = enableRecording
 
-        if enableScreenshots {
-          self.registerScreenshotObserver()
-        }
-        if enableRecording {
-          self.registerRecordingObservers()
-          let initialCaptured = self.evaluateCurrentCaptureState()
-          self.handleRecordingStateChange(
-            nowRecording: initialCaptured,
-            detectionMethod: self.recordingDetectionMethodName()
-          )
-        }
+      if enableScreenshots {
+        self.registerScreenshotObserver()
+      }
+      if enableRecording {
+        self.registerRecordingObservers()
+        let initialCaptured = self.evaluateCurrentCaptureState()
+        self.handleRecordingStateChange(
+          nowRecording: initialCaptured,
+          detectionMethod: self.recordingDetectionMethodName()
+        )
+      }
 
-        completion([
-          "started": true,
-          "isRecording": self.isRecordingActive,
-          "capabilities": self.buildCapabilitiesMap(),
-        ])
+      completion([
+        "started": true,
+        "isRecording": self.isRecordingActive,
+        "capabilities": self.buildCapabilitiesMap(),
+      ])
+    }
+
+    if Thread.isMainThread {
+      MainActor.assumeIsolated(work)
+    } else {
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated(work)
       }
     }
   }
 
   private func stopCaptureDetection() {
+    detectionGeneration &+= 1
     captureDetectionEnabled = false
     screenshotDetectionEnabled = false
     recordingDetectionEnabled = false
+    isRecordingActive = false
     if Thread.isMainThread {
       MainActor.assumeIsolated {
         unregisterAllObservers()
@@ -170,6 +195,7 @@ public final class MobileDiagnosticSdkPlugin: NSObject, FlutterPlugin, FlutterSt
 
   // MARK: - Observers
 
+  @MainActor
   private func registerScreenshotObserver() {
     let center = NotificationCenter.default
     let observer = center.addObserver(
@@ -177,19 +203,21 @@ public final class MobileDiagnosticSdkPlugin: NSObject, FlutterPlugin, FlutterSt
       object: nil,
       queue: .main
     ) { [weak self] _ in
-      guard let self = self,
-            self.captureDetectionEnabled,
-            self.screenshotDetectionEnabled else {
-        return
+      MainActor.assumeIsolated {
+        guard let self = self,
+              self.captureDetectionEnabled,
+              self.screenshotDetectionEnabled else {
+          return
+        }
+        self.emitCaptureEvent(
+          type: "SCREENSHOT_DETECTED",
+          detectionMethod: "UIApplication.userDidTakeScreenshotNotification",
+          metadata: [
+            "postCaptureNotification": true,
+            "systemVersion": UIDevice.current.systemVersion,
+          ]
+        )
       }
-      self.emitCaptureEvent(
-        type: "SCREENSHOT_DETECTED",
-        detectionMethod: "UIApplication.userDidTakeScreenshotNotification",
-        metadata: [
-          "postCaptureNotification": true,
-          "systemVersion": UIDevice.current.systemVersion,
-        ]
-      )
     }
     notificationObservers.append(observer)
   }
@@ -323,6 +351,7 @@ public final class MobileDiagnosticSdkPlugin: NSObject, FlutterPlugin, FlutterSt
     handleRecordingStateChange(nowRecording: nowRecording, detectionMethod: source)
   }
 
+  @MainActor
   private func handleRecordingStateChange(nowRecording: Bool, detectionMethod: String) {
     if nowRecording == isRecordingActive {
       return
@@ -396,6 +425,7 @@ public final class MobileDiagnosticSdkPlugin: NSObject, FlutterPlugin, FlutterSt
     ]
   }
 
+  @MainActor
   private func buildCapabilitiesMap() -> [String: Any?] {
     let usesSceneCaptureState: Bool
     if #available(iOS 17.0, *) {
@@ -427,6 +457,7 @@ public final class MobileDiagnosticSdkPlugin: NSObject, FlutterPlugin, FlutterSt
     #endif
   }
 
+  @MainActor
   private func emitCaptureEvent(
     type: String,
     detectionMethod: String,
@@ -440,12 +471,6 @@ public final class MobileDiagnosticSdkPlugin: NSObject, FlutterPlugin, FlutterSt
       "detectionMethod": detectionMethod,
       "metadata": metadata,
     ]
-    if Thread.isMainThread {
-      eventSink?(payload)
-    } else {
-      DispatchQueue.main.async { [weak self] in
-        self?.eventSink?(payload)
-      }
-    }
+    eventSink?(payload)
   }
 }

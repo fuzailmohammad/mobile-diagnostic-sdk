@@ -8,6 +8,7 @@ import '../core/diagnostic_logger.dart';
 import '../interceptors/diagnostic_dio_interceptor.dart';
 import '../models/diagnostic_incident.dart';
 import '../models/upload_result.dart';
+import '../security/data_redactor.dart';
 import '../utils/network_utils.dart';
 import '../utils/timestamp_utils.dart';
 import 'bundle_compressor.dart';
@@ -22,17 +23,22 @@ class DiagnosticUploadService {
     Dio? dio,
     BundleCompressor? compressor,
     RetryManager? retryManager,
+    DataRedactor? redactor,
     DiagnosticLogger? logger,
   }) : _config = config,
        _dio = dio ?? Dio(),
+       _ownsDio = dio == null,
        _compressor = compressor ?? BundleCompressor(),
        _retryManager = retryManager ?? RetryManager(),
+       _redactor = redactor ?? DataRedactor(),
        _logger = logger ?? DiagnosticLogger();
 
   DiagnosticConfig _config;
   final Dio _dio;
+  final bool _ownsDio;
   final BundleCompressor _compressor;
   final RetryManager _retryManager;
+  final DataRedactor _redactor;
   final DiagnosticLogger _logger;
 
   final Set<CancelToken> _activeCancelTokens = <CancelToken>{};
@@ -161,6 +167,17 @@ class DiagnosticUploadService {
 
       final statusCode = response.statusCode ?? 0;
       if (statusCode >= 200 && statusCode < 300) {
+        if (response.data is Map && response.data['acknowledged'] == false) {
+          return UploadResult(
+            incidentId: incident.incidentId,
+            status: IncidentUploadStatus.failed,
+            timestamp: TimestampUtils.nowUtc(),
+            attemptNumber: attemptNumber,
+            httpStatusCode: statusCode,
+            errorMessage: 'Server declined upload acknowledgement.',
+            isRetryable: true,
+          );
+        }
         final refId = _extractReferenceId(response.data);
         return UploadResult(
           incidentId: incident.incidentId,
@@ -184,6 +201,7 @@ class DiagnosticUploadService {
       );
     } on DioException catch (dioError) {
       final isCancelled = dioError.type == DioExceptionType.cancel;
+      final rawMsg = dioError.message ?? dioError.type.name;
       return UploadResult(
         incidentId: incident.incidentId,
         status: isCancelled
@@ -192,7 +210,7 @@ class DiagnosticUploadService {
         timestamp: TimestampUtils.nowUtc(),
         attemptNumber: attemptNumber,
         httpStatusCode: dioError.response?.statusCode,
-        errorMessage: dioError.message ?? dioError.type.name,
+        errorMessage: _redactor.redactText(rawMsg),
         isRetryable:
             !isCancelled && _retryManager.isRetryableDioException(dioError),
       );
@@ -202,7 +220,7 @@ class DiagnosticUploadService {
         status: IncidentUploadStatus.failed,
         timestamp: TimestampUtils.nowUtc(),
         attemptNumber: attemptNumber,
-        errorMessage: error.toString(),
+        errorMessage: _redactor.redactText(error.toString()),
         isRetryable: true,
       );
     } finally {
@@ -227,7 +245,7 @@ class DiagnosticUploadService {
     return null;
   }
 
-  /// Cancels any active HTTP upload requests.
+  /// Cancels any active HTTP upload requests and closes owned HTTP resources.
   void cancelInFlightUploads() {
     for (final token in _activeCancelTokens.toList(growable: false)) {
       if (!token.isCancelled) {
@@ -235,5 +253,13 @@ class DiagnosticUploadService {
       }
     }
     _activeCancelTokens.clear();
+  }
+
+  /// Releases HTTP client resources if owned by this service.
+  void dispose() {
+    cancelInFlightUploads();
+    if (_ownsDio) {
+      _dio.close(force: false);
+    }
   }
 }

@@ -51,6 +51,8 @@ class UploadQueueManager {
 
   StreamSubscription<NetworkInfoModel>? _networkSubscription;
   Timer? _retryTimer;
+  final Set<String> _inFlightIncidentIds = <String>{};
+  bool _hasRecoveredStuckUploads = false;
   bool _isProcessing = false;
   bool _isDisposed = false;
 
@@ -63,7 +65,8 @@ class UploadQueueManager {
     _uploadService.updateConfig(config);
   }
 
-  /// Starts listening for network availability to drain pending uploads.
+  /// Starts listening for network availability to drain pending uploads,
+  /// recovering any jobs interrupted mid-upload in a prior launch.
   void start() {
     if (_isDisposed) {
       return;
@@ -75,6 +78,9 @@ class UploadQueueManager {
     });
     if (_config.automaticUpload) {
       unawaited(processQueue());
+    } else if (!_hasRecoveredStuckUploads) {
+      _hasRecoveredStuckUploads = true;
+      unawaited(_queueRepository.recoverStuckUploadingJobs());
     }
   }
 
@@ -116,7 +122,19 @@ class UploadQueueManager {
 
   /// Triggers an immediate upload attempt for a specific [incidentId], even
   /// when automatic upload is disabled or previous retries exhausted.
-  Future<UploadResult> uploadIncidentNow(String incidentId) async {
+  Future<UploadResult> uploadIncidentNow(
+    String incidentId, {
+    bool force = false,
+  }) async {
+    if (_isDisposed) {
+      return UploadResult(
+        incidentId: incidentId,
+        status: IncidentUploadStatus.cancelled,
+        timestamp: TimestampUtils.nowUtc(),
+        errorMessage: 'UploadQueueManager has been disposed.',
+        isRetryable: false,
+      );
+    }
     final incident = await _incidentRepository.getIncident(incidentId);
     if (incident == null) {
       return UploadResult(
@@ -125,6 +143,27 @@ class UploadQueueManager {
         timestamp: TimestampUtils.nowUtc(),
         errorMessage: 'Incident $incidentId was not found.',
         isRetryable: false,
+      );
+    }
+    if (!force && incident.uploadStatus == IncidentUploadStatus.uploaded) {
+      final existingJob = await _queueRepository.getByIncidentId(incidentId);
+      return UploadResult(
+        incidentId: incidentId,
+        status: IncidentUploadStatus.uploaded,
+        timestamp: incident.uploadedAt ?? TimestampUtils.nowUtc(),
+        attemptNumber: incident.uploadAttempts,
+        httpStatusCode: existingJob?.lastHttpStatus,
+        remoteReferenceId: existingJob?.remoteReferenceId,
+      );
+    }
+    if (_inFlightIncidentIds.contains(incidentId)) {
+      return UploadResult(
+        incidentId: incidentId,
+        status: IncidentUploadStatus.uploading,
+        timestamp: TimestampUtils.nowUtc(),
+        attemptNumber: incident.uploadAttempts,
+        errorMessage: 'Upload already in progress for $incidentId.',
+        isRetryable: true,
       );
     }
     if (incident.bundlePath == null) {
@@ -137,52 +176,57 @@ class UploadQueueManager {
       );
     }
 
-    final existingJob = await _queueRepository.getByIncidentId(incidentId);
-    final queueId = existingJob?.queueId ?? _idGenerator.generateUploadId();
-    if (existingJob == null) {
-      await _queueRepository.enqueue(
-        queueId: queueId,
-        incidentId: incidentId,
-        bundlePath: incident.bundlePath!,
-        idempotencyKey: incidentId,
-        maxRetries: _config.maxUploadRetries,
+    _inFlightIncidentIds.add(incidentId);
+    try {
+      final existingJob = await _queueRepository.getByIncidentId(incidentId);
+      final queueId = existingJob?.queueId ?? _idGenerator.generateUploadId();
+      if (existingJob == null) {
+        await _queueRepository.enqueue(
+          queueId: queueId,
+          incidentId: incidentId,
+          bundlePath: incident.bundlePath!,
+          idempotencyKey: incidentId,
+          maxRetries: _config.maxUploadRetries,
+        );
+      }
+
+      final nextAttempt =
+          (existingJob?.attemptCount ?? incident.uploadAttempts) + 1;
+      await _queueRepository.markUploading(queueId, nextAttempt);
+      await _incidentRepository.upsertIncident(
+        incident.copyWith(
+          uploadStatus: IncidentUploadStatus.uploading,
+          uploadAttempts: nextAttempt,
+        ),
       );
-    }
 
-    final nextAttempt =
-        (existingJob?.attemptCount ?? incident.uploadAttempts) + 1;
-    await _queueRepository.markUploading(queueId, nextAttempt);
-    await _incidentRepository.upsertIncident(
-      incident.copyWith(
-        uploadStatus: IncidentUploadStatus.uploading,
-        uploadAttempts: nextAttempt,
-      ),
-    );
+      _emitResult(
+        UploadResult(
+          incidentId: incidentId,
+          status: IncidentUploadStatus.uploading,
+          timestamp: TimestampUtils.nowUtc(),
+          attemptNumber: nextAttempt,
+        ),
+      );
 
-    _emitResult(
-      UploadResult(
-        incidentId: incidentId,
-        status: IncidentUploadStatus.uploading,
-        timestamp: TimestampUtils.nowUtc(),
+      final result = await _uploadService.uploadBundle(
+        incident: incident,
+        bundleFile: File(incident.bundlePath!),
+        idempotencyKey: existingJob?.idempotencyKey ?? incidentId,
         attemptNumber: nextAttempt,
-      ),
-    );
+      );
 
-    final result = await _uploadService.uploadBundle(
-      incident: incident,
-      bundleFile: File(incident.bundlePath!),
-      idempotencyKey: existingJob?.idempotencyKey ?? incidentId,
-      attemptNumber: nextAttempt,
-    );
-
-    await _applyUploadOutcome(
-      queueId: queueId,
-      incident: incident,
-      attemptCount: nextAttempt,
-      maxRetries: existingJob?.maxRetries ?? _config.maxUploadRetries,
-      result: result,
-    );
-    return result;
+      await _applyUploadOutcome(
+        queueId: queueId,
+        incident: incident,
+        attemptCount: nextAttempt,
+        maxRetries: existingJob?.maxRetries ?? _config.maxUploadRetries,
+        result: result,
+      );
+      return result;
+    } finally {
+      _inFlightIncidentIds.remove(incidentId);
+    }
   }
 
   /// Queries the current persisted [IncidentUploadStatus] for [incidentId].
@@ -204,6 +248,10 @@ class UploadQueueManager {
     _retryTimer = null;
 
     try {
+      if (!_hasRecoveredStuckUploads) {
+        _hasRecoveredStuckUploads = true;
+        await _queueRepository.recoverStuckUploadingJobs();
+      }
       final networkEligible = await _isNetworkEligibleForUpload();
       if (!networkEligible) {
         return;
@@ -220,6 +268,9 @@ class UploadQueueManager {
       DateTime? earliestNextRetry;
       for (final job in jobs) {
         if (_isDisposed) break;
+        if (_inFlightIncidentIds.contains(job.incidentId)) {
+          continue;
+        }
         final incident = await _incidentRepository.getIncident(job.incidentId);
         if (incident == null) {
           continue;
@@ -232,42 +283,47 @@ class UploadQueueManager {
           continue;
         }
 
-        final nextAttempt = job.attemptCount + 1;
-        await _queueRepository.markUploading(job.queueId, nextAttempt);
-        await _incidentRepository.upsertIncident(
-          incident.copyWith(
-            uploadStatus: IncidentUploadStatus.uploading,
-            uploadAttempts: nextAttempt,
-          ),
-        );
-        _emitResult(
-          UploadResult(
-            incidentId: incident.incidentId,
-            status: IncidentUploadStatus.uploading,
-            timestamp: TimestampUtils.nowUtc(),
+        _inFlightIncidentIds.add(job.incidentId);
+        try {
+          final nextAttempt = job.attemptCount + 1;
+          await _queueRepository.markUploading(job.queueId, nextAttempt);
+          await _incidentRepository.upsertIncident(
+            incident.copyWith(
+              uploadStatus: IncidentUploadStatus.uploading,
+              uploadAttempts: nextAttempt,
+            ),
+          );
+          _emitResult(
+            UploadResult(
+              incidentId: incident.incidentId,
+              status: IncidentUploadStatus.uploading,
+              timestamp: TimestampUtils.nowUtc(),
+              attemptNumber: nextAttempt,
+            ),
+          );
+
+          final result = await _uploadService.uploadBundle(
+            incident: incident,
+            bundleFile: File(job.bundlePath),
+            idempotencyKey: job.idempotencyKey,
             attemptNumber: nextAttempt,
-          ),
-        );
+          );
 
-        final result = await _uploadService.uploadBundle(
-          incident: incident,
-          bundleFile: File(job.bundlePath),
-          idempotencyKey: job.idempotencyKey,
-          attemptNumber: nextAttempt,
-        );
+          final nextRetryAt = await _applyUploadOutcome(
+            queueId: job.queueId,
+            incident: incident,
+            attemptCount: nextAttempt,
+            maxRetries: job.maxRetries,
+            result: result,
+          );
 
-        final nextRetryAt = await _applyUploadOutcome(
-          queueId: job.queueId,
-          incident: incident,
-          attemptCount: nextAttempt,
-          maxRetries: job.maxRetries,
-          result: result,
-        );
-
-        if (nextRetryAt != null &&
-            (earliestNextRetry == null ||
-                nextRetryAt.isBefore(earliestNextRetry))) {
-          earliestNextRetry = nextRetryAt;
+          if (nextRetryAt != null &&
+              (earliestNextRetry == null ||
+                  nextRetryAt.isBefore(earliestNextRetry))) {
+            earliestNextRetry = nextRetryAt;
+          }
+        } finally {
+          _inFlightIncidentIds.remove(job.incidentId);
         }
       }
 
@@ -395,7 +451,7 @@ class UploadQueueManager {
     _retryTimer = null;
     await _networkSubscription?.cancel();
     _networkSubscription = null;
-    _uploadService.cancelInFlightUploads();
+    _uploadService.dispose();
     if (!_statusController.isClosed) {
       await _statusController.close();
     }
