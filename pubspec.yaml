@@ -1,0 +1,54 @@
+name: mobile_diagnostic_sdk
+description: >-
+  A reusable Flutter SDK for automatic screenshot and screen recording detection,
+  device diagnostics, network monitoring, API tracing, application event tracking,
+  local incident storage, and configurable automatic diagnostic uploads.
+version: 1.0.0
+homepage: https://github.com/mobilediagnostic/mobile_diagnostic_sdk
+repository: https://github.com/mobilediagnostic/mobile_diagnostic_sdk
+issue_tracker: https://github.com/mobilediagnostic/mobile_diagnostic_sdk/issues
+topics:
+  - diagnostics
+  - monitoring
+  - logging
+  - analytics
+  - crash-reporting
+
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+  flutter: '>=3.38.1'
+
+dependencies:
+  archive: ^4.0.0
+  connectivity_plus: ^7.0.0
+  crypto: ^3.0.6
+  device_info_plus: ^13.0.0
+  dio: ^5.7.0
+  drift: ^2.30.0
+  flutter:
+    sdk: flutter
+  flutter_secure_storage: ^11.0.0
+  meta: ^1.15.0
+  package_info_plus: ^10.0.0
+  path: ^1.9.0
+  path_provider: ^2.1.5
+  plugin_platform_interface: ^2.1.8
+  sqlite3: ^3.0.0
+  uuid: ^4.5.0
+
+dev_dependencies:
+  build_runner: ^2.10.0
+  drift_dev: ^2.30.0
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+  mocktail: ^1.0.4
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: dev.mobilediagnostic.mobile_diagnostic_sdk
+        pluginClass: MobileDiagnosticSdkPlugin
+      ios:
+        pluginClass: MobileDiagnosticSdkPlugin
